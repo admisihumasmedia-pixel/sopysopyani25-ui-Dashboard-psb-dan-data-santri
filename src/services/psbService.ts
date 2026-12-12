@@ -1,0 +1,723 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  Timestamp,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  Applicant,
+  ApplicantFormInput,
+  DEFAULT_ACADEMIC_YEAR,
+  DEFAULT_PROMO_BENEFIT,
+  isLegacyPromoBenefit,
+  isStandardPromoBenefitPreset,
+  Lead,
+  LeadFormInput,
+  RegistrationStatus,
+} from '../types/psb';
+import {
+  normalizeLeadFollowUpStatus,
+  sanitizeAcademicYear,
+  sanitizeApplicantPayload,
+  sanitizeLeadPayload,
+  validateApplicantInput,
+  validateLeadInput,
+} from '../utils/validation';
+
+function sortByUpdatedDesc<T extends { updatedAt: Timestamp | null }>(items: T[]): T[] {
+  return [...items].sort((a, b) => {
+    const tA = a.updatedAt ? a.updatedAt.toMillis() : 0;
+    const tB = b.updatedAt ? b.updatedAt.toMillis() : 0;
+    return tB - tA;
+  });
+}
+
+export function subscribeApplicants(
+  uid: string,
+  isAdmin: boolean,
+  onData: (items: Applicant[]) => void,
+  onError: (err: Error) => void
+) {
+  const path = 'applicants';
+  const q = isAdmin
+    ? query(collection(db, path), orderBy('updatedAt', 'desc'), limit(500))
+    : query(collection(db, path), where('createdBy', '==', uid), limit(500));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const rows: Applicant[] = snapshot.docs.map((d) => {
+        const data = d.data() as Omit<Applicant, 'id'>;
+        const fallbackDate = data.createdAt
+          ? data.createdAt.toDate().toISOString().slice(0, 10)
+          : '';
+        const rawPromo = (data.promoBenefit || '')
+          .replace(/[\r\n]+/g, ' ')
+          .replace(/\s{2,}/g, ' ')
+          .trim();
+        return {
+          id: d.id,
+          ...data,
+          academicYear: data.academicYear || DEFAULT_ACADEMIC_YEAR,
+          promoBenefit: isLegacyPromoBenefit(rawPromo)
+            ? DEFAULT_PROMO_BENEFIT
+            : rawPromo,
+          infoSourceDetail: data.infoSourceDetail || '',
+          registrationDate: data.registrationDate || fallbackDate,
+        };
+      });
+      onData(isAdmin ? rows : sortByUpdatedDesc(rows));
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+export function subscribeLeads(
+  uid: string,
+  isAdmin: boolean,
+  onData: (items: Lead[]) => void,
+  onError: (err: Error) => void
+) {
+  const path = 'leads';
+  const q = isAdmin
+    ? query(collection(db, path), orderBy('updatedAt', 'desc'), limit(500))
+    : query(collection(db, path), where('createdBy', '==', uid), limit(500));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const rows: Lead[] = snapshot.docs.map((d) => {
+        const data = d.data() as Omit<Lead, 'id'>;
+        return {
+          id: d.id,
+          ...data,
+          academicYear: data.academicYear || DEFAULT_ACADEMIC_YEAR,
+          infoSourceDetail: data.infoSourceDetail || '',
+          followUpStatus: normalizeLeadFollowUpStatus(data.followUpStatus),
+          nextFollowUpDate: data.nextFollowUpDate || '',
+        };
+      });
+      onData(isAdmin ? rows : sortByUpdatedDesc(rows));
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+export async function createApplicant(
+  rawInput: ApplicantFormInput,
+  uid: string,
+  email: string
+): Promise<string> {
+  const validationError = validateApplicantInput(rawInput);
+  if (validationError) {
+    throw new Error(validationError);
+  }
+  const clean = sanitizeApplicantPayload(rawInput);
+  const newRef = doc(collection(db, 'applicants'));
+  const path = `applicants/${newRef.id}`;
+
+  try {
+    await setDoc(newRef, {
+      ...clean,
+      createdBy: uid,
+      createdByEmail: email.slice(0, 150),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return newRef.id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateApplicant(
+  applicantId: string,
+  rawInput: ApplicantFormInput
+): Promise<void> {
+  const validationError = validateApplicantInput(rawInput);
+  if (validationError) {
+    throw new Error(validationError);
+  }
+  const clean = sanitizeApplicantPayload(rawInput);
+  const path = `applicants/${applicantId}`;
+
+  try {
+    await updateDoc(doc(db, 'applicants', applicantId), {
+      ...clean,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateApplicantStatus(
+  applicantId: string,
+  payload: {
+    status: RegistrationStatus;
+    statusCategoryReason: string;
+    statusReason: string;
+    selectionSchedule: string;
+    followUpNotes: string;
+  }
+): Promise<void> {
+  if (
+    (payload.status === 'ragu' || payload.status === 'mengundurkan_diri') &&
+    payload.statusReason.trim().length < 3
+  ) {
+    throw new Error(
+      payload.status === 'ragu'
+        ? 'Alasan ragu-ragu wajib diisi minimal 3 karakter.'
+        : 'Alasan mengundurkan diri wajib diisi minimal 3 karakter.'
+    );
+  }
+
+  const path = `applicants/${applicantId}`;
+  try {
+    await updateDoc(doc(db, 'applicants', applicantId), {
+      status: payload.status,
+      statusCategoryReason:
+        payload.status === 'ragu' || payload.status === 'mengundurkan_diri'
+          ? payload.statusCategoryReason.trim().slice(0, 100)
+          : '',
+      statusReason:
+        payload.status === 'ragu' || payload.status === 'mengundurkan_diri'
+          ? payload.statusReason.trim().slice(0, 500)
+          : '',
+      selectionSchedule: payload.selectionSchedule.trim().slice(0, 80),
+      followUpNotes: payload.followUpNotes.trim().slice(0, 500),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteApplicant(applicantId: string): Promise<void> {
+  const path = `applicants/${applicantId}`;
+  try {
+    await deleteDoc(doc(db, 'applicants', applicantId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function createLead(
+  rawInput: LeadFormInput,
+  uid: string,
+  email: string
+): Promise<string> {
+  const validationError = validateLeadInput(rawInput);
+  if (validationError) {
+    throw new Error(validationError);
+  }
+  const clean = sanitizeLeadPayload(rawInput);
+  const newRef = doc(collection(db, 'leads'));
+  const path = `leads/${newRef.id}`;
+
+  try {
+    await setDoc(newRef, {
+      ...clean,
+      createdBy: uid,
+      createdByEmail: email.slice(0, 150),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return newRef.id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateLead(
+  leadId: string,
+  rawInput: LeadFormInput
+): Promise<void> {
+  const validationError = validateLeadInput(rawInput);
+  if (validationError) {
+    throw new Error(validationError);
+  }
+  const clean = sanitizeLeadPayload(rawInput);
+  const path = `leads/${leadId}`;
+
+  try {
+    await updateDoc(doc(db, 'leads', leadId), {
+      ...clean,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function markLeadConverted(
+  leadId: string,
+  applicantId: string
+): Promise<void> {
+  const path = `leads/${leadId}`;
+  try {
+    await updateDoc(doc(db, 'leads', leadId), {
+      followUpStatus: 'dikonversi',
+      nextFollowUpDate: '',
+      convertedApplicantId: applicantId.slice(0, 128),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteLead(leadId: string): Promise<void> {
+  const path = `leads/${leadId}`;
+  try {
+    await deleteDoc(doc(db, 'leads', leadId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function migrateCloudPsbPromoAndInfoDetail(
+  uid: string,
+  hasTeamAccess: boolean
+): Promise<number> {
+  const migrationKey = `psb_cloud_promo60_v2_${uid}`;
+  const cacheKey = 'psb_last_promo_benefit_v1';
+
+  try {
+    const rawCache = localStorage.getItem(cacheKey);
+    if (rawCache) {
+      try {
+        const parsed = JSON.parse(rawCache) as {
+          lastOverall?: string;
+          byPromo?: Record<string, string>;
+          history?: string[];
+        };
+        const cleanLast = isLegacyPromoBenefit(parsed.lastOverall)
+          ? ''
+          : (parsed.lastOverall || '').trim();
+        const cleanByPromo: Record<string, string> = {};
+        if (parsed.byPromo && typeof parsed.byPromo === 'object') {
+          for (const [k, v] of Object.entries(parsed.byPromo)) {
+            if (typeof v === 'string' && !isLegacyPromoBenefit(v)) {
+              cleanByPromo[k] = v.trim();
+            }
+          }
+        }
+        const cleanHistory = Array.isArray(parsed.history)
+          ? parsed.history.filter(
+              (v) => typeof v === 'string' && !isLegacyPromoBenefit(v)
+            )
+          : [];
+        localStorage.setItem(
+          cacheKey,
+          JSON.stringify({
+            lastOverall: cleanLast,
+            byPromo: cleanByPromo,
+            history: cleanHistory,
+          })
+        );
+      } catch {
+        // Ignore cache parse error
+      }
+    }
+
+    const hasRunSweep = localStorage.getItem(migrationKey) === 'true';
+
+    const applicantsQuery = hasTeamAccess
+      ? query(collection(db, 'applicants'), limit(500))
+      : query(collection(db, 'applicants'), where('createdBy', '==', uid), limit(500));
+
+    const leadsQuery = hasTeamAccess
+      ? query(collection(db, 'leads'), limit(500))
+      : query(collection(db, 'leads'), where('createdBy', '==', uid), limit(500));
+
+    const [applicantsSnap, leadsSnap] = await Promise.all([
+      getDocs(applicantsQuery),
+      getDocs(leadsQuery),
+    ]);
+
+    const pendingUpdates: Array<{
+      ref: ReturnType<typeof doc>;
+      payload: Record<string, unknown>;
+    }> = [];
+
+    for (const d of applicantsSnap.docs) {
+      const raw = d.data() as Record<string, unknown>;
+      if (!hasTeamAccess && raw.status === 'mengundurkan_diri') {
+        continue;
+      }
+      const rawPromoOriginal =
+        typeof raw.promoBenefit === 'string' ? raw.promoBenefit : '';
+      const rawPromo = rawPromoOriginal
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      const hasMultiLinePromo = /[\r\n]/.test(rawPromoOriginal);
+      const hasInfoDetailKey =
+        Object.prototype.hasOwnProperty.call(raw, 'infoSourceDetail') &&
+        typeof raw.infoSourceDetail === 'string';
+      const needsPromoUpdate =
+        isLegacyPromoBenefit(rawPromo) ||
+        hasMultiLinePromo ||
+        (!hasRunSweep && !isStandardPromoBenefitPreset(rawPromo));
+
+      if (needsPromoUpdate || !hasInfoDetailKey) {
+        const payload: Record<string, unknown> = {
+          updatedAt: serverTimestamp(),
+        };
+        if (needsPromoUpdate) {
+          payload.promoBenefit = isLegacyPromoBenefit(rawPromo)
+            ? DEFAULT_PROMO_BENEFIT
+            : rawPromo.slice(0, 150);
+        }
+        if (!hasInfoDetailKey) {
+          payload.infoSourceDetail = '';
+        }
+        pendingUpdates.push({ ref: d.ref, payload });
+      }
+    }
+
+    for (const d of leadsSnap.docs) {
+      const raw = d.data() as Record<string, unknown>;
+      const hasInfoDetailKey =
+        Object.prototype.hasOwnProperty.call(raw, 'infoSourceDetail') &&
+        typeof raw.infoSourceDetail === 'string';
+      if (!hasInfoDetailKey) {
+        pendingUpdates.push({
+          ref: d.ref,
+          payload: {
+            infoSourceDetail: '',
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
+    }
+
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < pendingUpdates.length; i += CHUNK_SIZE) {
+      const chunk = pendingUpdates.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        batch.update(op.ref, op.payload);
+      }
+      await batch.commit();
+    }
+
+    localStorage.setItem(migrationKey, 'true');
+    return pendingUpdates.length;
+  } catch {
+    return 0;
+  }
+}
+
+export async function checkWorkspaceSeeded(uid: string): Promise<boolean> {
+  const path = `workspaceMeta/seed_${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'workspaceMeta', `seed_${uid}`));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
+export async function seedSamplePsbData(
+  uid: string,
+  email: string,
+  academicYear = DEFAULT_ACADEMIC_YEAR
+): Promise<boolean> {
+  const targetYear = sanitizeAcademicYear(academicYear);
+  const sentinelRef = doc(db, 'workspaceMeta', `seed_${uid}`);
+  try {
+    const existing = await getDoc(sentinelRef);
+    if (existing.exists()) {
+      return false;
+    }
+
+    const batch = writeBatch(db);
+
+    const sampleApplicants: ApplicantFormInput[] = [
+      {
+        academicYear: targetYear,
+        registrationCode: 'PSB-INT-001',
+        fullName: 'Muhammad Farhan Al-Faruq',
+        gender: 'Putra',
+        track: 'internal_sma',
+        targetLevel: 'SMA IT',
+        originClass: '9A Putra',
+        domicileCity: 'Kota Depok',
+        domicileProvince: 'Jawa Barat',
+        domicileAddress: 'Jl. Margonda Raya No. 42, Beji',
+        originSchoolLevel: 'SMP IT (Internal)',
+        originSchoolName: 'SMP IT Darul Hikmah (Internal)',
+        promoName: 'Promo Mahrom Alumni',
+        promoBenefit: DEFAULT_PROMO_BENEFIT,
+        infoSource: 'Santri Internal Kelas IX',
+        infoSourceDetail: '',
+        parentName: 'H. Ahmad Fauzi',
+        parentPhone: '0812-8890-1122',
+        status: 'mendaftar',
+        statusCategoryReason: '',
+        statusReason: '',
+        selectionSchedule: '',
+        followUpNotes: 'Berkas rapor kelas 7-8 sudah lengkap, siap lanjut ke SMA IT.',
+        linkedLeadId: '',
+        registrationDate: '2026-09-12',
+      },
+      {
+        academicYear: targetYear,
+        registrationCode: 'PSB-INT-002',
+        fullName: 'Aisyah Humaira Zahra',
+        gender: 'Putri',
+        track: 'internal_sma',
+        targetLevel: 'SMA IT',
+        originClass: '9B Putri',
+        domicileCity: 'Kota Bogor',
+        domicileProvince: 'Jawa Barat',
+        domicileAddress: 'Perum Yasmin Sektor VI Blok C2',
+        originSchoolLevel: 'SMP IT (Internal)',
+        originSchoolName: 'SMP IT Darul Hikmah (Internal)',
+        promoName: 'Promo Adik Kandung Santri',
+        promoBenefit: DEFAULT_PROMO_BENEFIT,
+        infoSource: 'Santri Internal Kelas IX',
+        infoSourceDetail: '',
+        parentName: 'Hj. Siti Rahmawati',
+        parentPhone: '0813-4455-7788',
+        status: 'ragu',
+        statusCategoryReason: 'Menunggu Diskusi Keluarga Besar',
+        statusReason: 'Orang tua masih mendiskusikan pilihan peminatan saintek di SMA IT atau program khusus tahfidz.',
+        selectionSchedule: '',
+        followUpNotes: 'Dijadwalkan konsultasi kurikulum SMA IT dengan Wakil Kurikulum pekan ini.',
+        linkedLeadId: '',
+        registrationDate: '2026-10-08',
+      },
+      {
+        academicYear: targetYear,
+        registrationCode: 'PSB-INT-003',
+        fullName: 'Zaidan Hakim Pratama',
+        gender: 'Putra',
+        track: 'internal_sma',
+        targetLevel: 'SMA IT',
+        originClass: '9C Putra',
+        domicileCity: 'Jakarta Selatan',
+        domicileProvince: 'DKI Jakarta',
+        domicileAddress: 'Jl. Kebagusan Dalam No. 18, Pasar Minggu',
+        originSchoolLevel: 'SMP IT (Internal)',
+        originSchoolName: 'SMP IT Darul Hikmah (Internal)',
+        promoName: 'Promo Hafalan 1 Juz atau Juara 123',
+        promoBenefit: DEFAULT_PROMO_BENEFIT,
+        infoSource: 'Santri Internal Kelas IX',
+        infoSourceDetail: '',
+        parentName: 'Budi Santoso, S.T.',
+        parentPhone: '0811-2233-9900',
+        status: 'diterima',
+        statusCategoryReason: '',
+        statusReason: '',
+        selectionSchedule: 'Lulus Seleksi Gelombang 1',
+        followUpNotes: 'Hafalan 8 juz terverifikasi, sudah konfirmasi daftar ulang.',
+        linkedLeadId: '',
+        registrationDate: '2026-10-21',
+      },
+      {
+        academicYear: targetYear,
+        registrationCode: 'PSB-EKS-101',
+        fullName: 'Naufal Dzaki Ramadhan',
+        gender: 'Putra',
+        track: 'eksternal_smp',
+        targetLevel: 'SMP IT',
+        originClass: '-',
+        domicileCity: 'Kota Bandung',
+        domicileProvince: 'Jawa Barat',
+        domicileAddress: 'Komplek Antapani Mas Blok D-11',
+        originSchoolLevel: 'SD / MI',
+        originSchoolName: 'SDIT Al-Falah Bandung',
+        promoName: 'Promo September',
+        promoBenefit: DEFAULT_PROMO_BENEFIT,
+        infoSource: 'Media Sosial (IG / TikTok / YouTube)',
+        infoSourceDetail: 'Instagram @ummulqurotasikmalaya',
+        parentName: 'Rizky Ramadhan',
+        parentPhone: '0856-7711-2200',
+        status: 'mendaftar',
+        statusCategoryReason: '',
+        statusReason: '',
+        selectionSchedule: 'Menunggu Verifikasi Berkas',
+        followUpNotes: 'Baru melunasi biaya formulir pendaftaran awal tahun, perlu kirim panduan tes masuk.',
+        linkedLeadId: '',
+        registrationDate: '2026-09-24',
+      },
+      {
+        academicYear: targetYear,
+        registrationCode: 'PSB-EKS-102',
+        fullName: 'Khansa Nabila Putri',
+        gender: 'Putri',
+        track: 'eksternal_sma',
+        targetLevel: 'SMA IT',
+        originClass: '-',
+        domicileCity: 'Kota Bekasi',
+        domicileProvince: 'Jawa Barat',
+        domicileAddress: 'Jl. Kemang Pratama 2 No. 9',
+        originSchoolLevel: 'SMP / MTs (Eksternal)',
+        originSchoolName: 'SMPN 2 Kota Bekasi',
+        promoName: 'Promo Putra Daerah dan Priangan Timur',
+        promoBenefit: DEFAULT_PROMO_BENEFIT,
+        infoSource: 'Website Pesantren',
+        infoSourceDetail: 'Google Pencarian PSB',
+        parentName: 'Dr. Hendra Wijaya',
+        parentPhone: '0817-9900-3344',
+        status: 'mengundurkan_diri',
+        statusCategoryReason: 'Diterima di Sekolah Negeri / Unggulan Lain',
+        statusReason: 'Calon santri diterima jalur prestasi di SMAN unggulan dekat rumah orang tua di Bekasi.',
+        selectionSchedule: '',
+        followUpNotes: 'Wali santri sudah mengonfirmasi pengunduran diri dengan baik melalui telepon.',
+        linkedLeadId: '',
+        registrationDate: '2026-11-05',
+      },
+      {
+        academicYear: targetYear,
+        registrationCode: 'PSB-EKS-103',
+        fullName: 'Safira Azzahra',
+        gender: 'Putri',
+        track: 'eksternal_smp',
+        targetLevel: 'SMP IT',
+        originClass: '-',
+        domicileCity: 'Kab. Tangerang',
+        domicileProvince: 'Banten',
+        domicileAddress: 'BSD City Cluster The Zora Blok B5',
+        originSchoolLevel: 'SD / MI',
+        originSchoolName: 'MI Pembangunan UIN Jakarta',
+        promoName: 'Promo Adik Kandung Santri',
+        promoBenefit: DEFAULT_PROMO_BENEFIT,
+        infoSource: 'Saudara / Kerabat',
+        infoSourceDetail: 'Kakak kelas 10 SMA IT',
+        parentName: 'Ibu Ratna Dewi',
+        parentPhone: '0812-3400-5678',
+        status: 'tes_seleksi',
+        statusCategoryReason: '',
+        statusReason: '',
+        selectionSchedule: 'Minggu, 20 Des 2026 · 09.00 WIB',
+        followUpNotes: 'Adik dari santri kelas 10 SMA IT; orang tua meminta jadwal tes offline.',
+        linkedLeadId: '',
+        registrationDate: '2026-12-03',
+      },
+    ];
+
+    for (const item of sampleApplicants) {
+      const ref = doc(collection(db, 'applicants'));
+      batch.set(ref, {
+        ...item,
+        createdBy: uid,
+        createdByEmail: email.slice(0, 150),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const sampleLeads: LeadFormInput[] = [
+      {
+        academicYear: targetYear,
+        contactName: 'Bapak Irfan Maulana',
+        phone: '0813-9090-4545',
+        leadCategory: 'kontak_baru',
+        childName: 'Raffi Al-Ghifari',
+        childGender: 'Putra',
+        targetLevel: 'SMP IT',
+        track: 'eksternal_smp',
+        domicileCity: 'Kota Tangerang Selatan',
+        originSchoolName: 'SDN Pondok Aren 03',
+        infoSource: 'Media Sosial (IG / TikTok / YouTube)',
+        infoSourceDetail: 'Instagram Reels',
+        promoInterest: '',
+        existingSantriRef: '',
+        inquirySummary: 'Menanyakan rincian uang pangkal, SPP bulanan asrama, dan kuota kamar putra SMP IT.',
+        followUpStatus: 'sudah_diinfo',
+        nextFollowUpDate: new Date().toISOString().slice(0, 10),
+        convertedApplicantId: '',
+      },
+      {
+        academicYear: targetYear,
+        contactName: 'Ibu Nisa Kurniawati',
+        phone: '0852-1122-3344',
+        leadCategory: 'kontak_lama_bertanya',
+        childName: 'Salma Khoirunnisa',
+        childGender: 'Putri',
+        targetLevel: 'SMA IT',
+        track: 'eksternal_sma',
+        domicileCity: 'Kota Cirebon',
+        originSchoolName: 'MTsN 1 Kota Cirebon',
+        infoSource: 'Roadshow / Kunjungan Sekolah',
+        infoSourceDetail: 'Roadshow MTsN 1 Cirebon',
+        promoInterest: '',
+        existingSantriRef: '',
+        inquirySummary: 'Pernah bertanya saat kunjungan sekolah tahun lalu, kini menghubungi kembali untuk menanyakan syarat pendaftaran SMA.',
+        followUpStatus: 'berminat',
+        nextFollowUpDate: '2026-12-20',
+        convertedApplicantId: '',
+      },
+      {
+        academicYear: targetYear,
+        contactName: 'H. Ahmad Fauzi',
+        phone: '0812-8890-1122',
+        leadCategory: 'wali_santri_mendaftar_kembali',
+        childName: 'Nayla Salsabila',
+        childGender: 'Putri',
+        targetLevel: 'SMP IT',
+        track: 'eksternal_smp',
+        domicileCity: 'Kota Depok',
+        originSchoolName: 'SDIT Nurul Fikri Depok',
+        infoSource: 'Saudara / Kerabat',
+        infoSourceDetail: 'Wali dari M. Farhan Al-Faruq',
+        promoInterest: '',
+        existingSantriRef: 'Wali dari M. Farhan Al-Faruq (Kelas 9A Putra)',
+        inquirySummary: 'Wali santri existing mendaftarkan adik perempuannya masuk SMP IT dan meminta info jadwal kunjungan.',
+        followUpStatus: 'sudah_diinfo',
+        nextFollowUpDate: '',
+        convertedApplicantId: '',
+      },
+    ];
+
+    for (const lead of sampleLeads) {
+      const ref = doc(collection(db, 'leads'));
+      batch.set(ref, {
+        ...lead,
+        createdBy: uid,
+        createdByEmail: email.slice(0, 150),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(sentinelRef, {
+      seeded: true,
+      createdBy: uid,
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'applicants|leads|workspaceMeta');
+  }
+}
